@@ -32,7 +32,7 @@ using string = std::string;
 using string_iterator = std::string::iterator;
 
 static constexpr uint16_t min_cp_version = 1;
-static constexpr uint16_t max_cp_version = 5;
+static constexpr uint16_t max_cp_version = 6;
 
 static void report_service_description_err(const std::string &service_name, const std::string &what);
 
@@ -49,9 +49,8 @@ class prelim_dep
         : name(std::move(name_p)), dep_type(dep_type_p) { }
 };
 
-class service_record
+struct service_record
 {
-public:
     service_record(const std::string &name_p, service_type_t service_type, const std::string &chain_to_p,
             std::list<prelim_dep> dependencies_p, const std::list<string> &before_svcs,
             const std::list<string> &after_svcs, std::string consumer_of_name, log_type_id log_type)
@@ -70,6 +69,9 @@ public:
     std::list<string> after_svcs;
     std::string consumer_of_name;
     log_type_id log_type;
+
+    unsigned dep_depth = 0;
+    unsigned topology_index = 0;
 
     bool visited = false;  // flag used to detect cyclic dependencies
     bool cycle_free = false;
@@ -102,7 +104,13 @@ int main(int argc, char **argv)
     const char * control_socket_path = nullptr;
     std::string env_file;
 
-    std::vector<std::string> services_to_check;
+    struct service_to_check
+    {
+        std::string name;
+        unsigned dep_depth;
+    };
+
+    std::vector<service_to_check> services_to_check;
 
     // Process command line
     if (argc > 1) {
@@ -169,7 +177,7 @@ int main(int argc, char **argv)
                 }
             }
             else {
-                services_to_check.push_back(argv[i]);
+                services_to_check.push_back({argv[i], 0});
             }
         }
     }
@@ -204,9 +212,9 @@ int main(int argc, char **argv)
                 read_env_file_inline(env_file.c_str(), AT_FDCWD, true, menv, false,
                         log_inv_env_setting, log_bad_env_command);
             }
-            catch (std::system_error &err) {
+            catch (dio::iostream_system_err &err) {
                 std::cerr << DINIT_CHECK_APPNAME ": error reading environment file " << env_file
-                        << ": " << err.code().message() << "\n";
+                        << ": " << strerror(err.get_errno()) << "\n";
                 return EXIT_FAILURE;
             }
         }
@@ -240,11 +248,11 @@ int main(int argc, char **argv)
             get_remote_env(socknum, rbuffer, menv);
         }
         catch (cp_old_client_exception &e) {
-            std::cerr << DINIT_CHECK_APPNAME ": too old (daemon reports newer protocol version)\n";
+            cerr << DINIT_CHECK_APPNAME ": too old (daemon reports newer protocol version)\n";
             return EXIT_FAILURE;
         }
         catch (cp_old_server_exception &e) {
-            std::cerr << DINIT_CHECK_APPNAME ": daemon too old or protocol error\n";
+            cerr << DINIT_CHECK_APPNAME ": daemon too old or protocol error\n";
             return EXIT_FAILURE;
         }
         catch (cp_read_exception &e) {
@@ -255,29 +263,33 @@ int main(int argc, char **argv)
             cerr << DINIT_CHECK_APPNAME ": control socket write error: " << std::strerror(e.errcode) << "\n";
             return EXIT_FAILURE;
         }
+        catch (dinit_unknown_sd_conf &e) {
+            cerr << DINIT_CHECK_APPNAME ": unable to retrieve service description directories\n";
+            return EXIT_FAILURE;
+        }
         catch (dinit_protocol_error &e) {
             cerr << DINIT_CHECK_APPNAME ": protocol error\n";
             return EXIT_FAILURE;
         }
         catch (general_error &ge) {
-            std::cerr << DINIT_CHECK_APPNAME;
+            cerr << DINIT_CHECK_APPNAME;
             if (ge.get_action() != nullptr) {
-                std::cerr << ": " << ge.get_action();
+                cerr << ": " << ge.get_action();
                 std::string &arg = ge.get_arg();
                 if (!arg.empty()) {
-                    std::cerr << " " << arg;
+                    cerr << " " << arg;
                 }
             }
             if (ge.get_err() != 0) {
-                std::cerr << ": " << strerror(ge.get_err());
+                cerr << ": " << strerror(ge.get_err());
             }
-            std::cerr << '\n';
+            cerr << '\n';
             return EXIT_FAILURE;
         }
     }
 
     if (services_to_check.empty()) {
-        services_to_check.push_back("boot");
+        services_to_check.push_back({"boot", 0});
     }
 
     size_t num_services_to_check = services_to_check.size();
@@ -288,38 +300,60 @@ int main(int argc, char **argv)
 
     std::map<std::string, service_record *> service_set;
 
+    // Add a service (specified by name and its known dependency depth at the time of call) to the
+    // list of services that need to be loaded and checked.
+    auto add_service_to_check = [&](std::string name, unsigned dep_depth) {
+
+        if (dep_depth > (MAX_DEP_DEPTH + 1)) {
+            // We allow depth to go just beyond maximum, so we can detect and report the exceeding
+            // service(s) in the final check which we do below. Once past that extended maximum
+            // though, refuse to load any further services:
+            return;
+        }
+
+        auto i = service_set.find(name);
+        if (i != service_set.end()) {
+            service_record *sr = i->second;
+            sr->dep_depth = std::max(sr->dep_depth, dep_depth);
+            return;
+        }
+        for (auto j = services_to_check.begin(); j != services_to_check.end(); ++j) {
+            if (j->name == name) {
+                j->dep_depth = std::max(j->dep_depth, dep_depth);
+                return;
+            }
+        }
+        services_to_check.push_back({name, dep_depth});
+    };
+
     for (size_t i = 0; i < services_to_check.size(); ++i) {
-        const std::string &name = services_to_check[i];
+        const std::string &name = services_to_check[i].name;
         std::cout << "Checking service: " << name << "...\n";
         try {
             service_record *sr = load_service(service_set, name, service_dir_paths);
             service_set[name] = sr;
             // add dependencies to services_to_check
             for (auto &dep : sr->dependencies) {
-                if (service_set.count(dep.name) == 0 && !contains(services_to_check, dep.name)) {
-                    services_to_check.push_back(dep.name);
-                }
+                add_service_to_check(dep.name, services_to_check[i].dep_depth + 1);
             }
+
+            // For chain_to, after, before, consumer_of, use depth 0 as this is not a real dependency.
+            // TODO: limit recursive loading for these pseudo-dependencies somehow.
+
             // add chain_to to services_to_check
-            if (!sr->chain_to.empty() && !contains(services_to_check, sr->chain_to)) {
-                if (!contains(services_to_check, sr->chain_to)) {
-                    services_to_check.push_back(sr->chain_to);
-                }
+            if (!sr->chain_to.empty()) {
+                add_service_to_check(sr->chain_to, 0);
             }
             // add before_svcs and after_svcs to services_to_check
             for (const std::string &before_name : sr->before_svcs) {
-                if (!contains(services_to_check, before_name)) {
-                    services_to_check.push_back(before_name);
-                }
+                add_service_to_check(before_name, 0);
             }
             for (const std::string &after_name : sr->after_svcs) {
-                if (!contains(services_to_check, after_name)) {
-                    services_to_check.push_back(after_name);
-                }
+                add_service_to_check(after_name, 0);
             }
             // add consumed service (if any) to services to check
             if (!sr->consumer_of_name.empty()) {
-                services_to_check.push_back(sr->consumer_of_name);
+                add_service_to_check(sr->consumer_of_name, 0);
             }
         }
         catch (service_load_exc &exc) {
@@ -330,25 +364,31 @@ int main(int argc, char **argv)
 
     std::cout << "Performing secondary checks...\n";
 
+    auto find_service_or_null = [&](const std::string &name) -> service_record * {
+        auto it = service_set.find(name);
+        if (it == service_set.end()) return nullptr;
+        return it->second;
+    };
+
     for (const auto &svc_name_record : service_set) {
         if (!svc_name_record.second->consumer_of_name.empty()) {
-            auto consumer_of_it = service_set.find(svc_name_record.second->consumer_of_name);
-            if (consumer_of_it != service_set.end()) {
-                if (consumer_of_it->second->log_type != log_type_id::PIPE) {
+            auto consumer_of_svc = find_service_or_null(svc_name_record.second->consumer_of_name);
+            if (consumer_of_svc != nullptr) {
+                if (consumer_of_svc->log_type != log_type_id::PIPE) {
                     std::cerr << "Service '" << svc_name_record.first << "': specified as consumer of service '"
-                            << consumer_of_it->first << "' which has log-type that is not 'pipe'.\n";
+                            << consumer_of_svc->name << "' which has log-type that is not 'pipe'.\n";
                     errors_found = true;
                 }
-                else if (!value(consumer_of_it->second->service_type).is_in(service_type_t::PROCESS,
+                else if (!value(consumer_of_svc->service_type).is_in(service_type_t::PROCESS,
                         service_type_t::BGPROCESS, service_type_t::SCRIPTED)) {
                     std::cerr << "Service '" << svc_name_record.first << "': specified as consumer of service '"
-                            << consumer_of_it->first << "' which is not a process-based service.\n";
+                            << consumer_of_svc->name << "' which is not a process-based service.\n";
                     errors_found = true;
                 }
             }
             else {
                 std::cerr << "Warning: Service '" << svc_name_record.first << "' specified as consumer of service '"
-                        << consumer_of_it->first << "' which was not found.\n";
+                        << svc_name_record.second->consumer_of_name << "' which was not found.\n";
             }
         }
 
@@ -356,41 +396,95 @@ int main(int argc, char **argv)
         // (from the dependent). Similarly for "after" links set up a dependency. These dependencies allow cycle
         // checking.
         for (const std::string &before_name : svc_name_record.second->before_svcs) {
-            auto before_svc_it = service_set.find(before_name);
-            if (before_svc_it != service_set.end()) {
-                before_svc_it->second->dependencies.emplace_back(svc_name_record.first,
+            service_record *before_svc = find_service_or_null(before_name);
+            if (before_svc != nullptr) {
+                before_svc->dependencies.emplace_back(svc_name_record.first,
                         dependency_type::BEFORE);
             }
         }
         for (const std::string &after_name : svc_name_record.second->after_svcs) {
-        	auto after_svc_it = service_set.find(after_name);
-        	if (after_svc_it != service_set.end()) {
-        		svc_name_record.second->dependencies.emplace_back(after_svc_it->first,
-        				dependency_type::AFTER);
-        	}
+            service_record *after_svc = find_service_or_null(after_name);
+            if (after_svc != nullptr) {
+                svc_name_record.second->dependencies.emplace_back(after_name,
+                        dependency_type::AFTER);
+            }
         }
     }
 
-    // Check for circular dependencies
+    // Perform topological sort. First, set topology index for each service to the number of
+    // incoming edges to the service:
+    for (auto &entry : service_set) {
+        for (const auto &dep : entry.second->dependencies) {
+            if (dep.dep_type == dependency_type::BEFORE || dep.dep_type == dependency_type::AFTER) continue;
+            service_record *dep_svc = find_service_or_null(dep.name);
+            if (dep_svc == nullptr) continue;
+            dep_svc->topology_index++;
+        }
+    }
+
+    unsigned current_depth = 0;
+
+    // Now pull out all services with topology index of 0 (int current_svcs)
+    std::list<service_record *> current_svcs;
+    for (auto &entry : service_set) {
+        if (entry.second == nullptr) continue;
+        if (entry.second->topology_index != 0) continue;
+        entry.second->dep_depth = current_depth;
+        current_svcs.push_back(entry.second);
+    }
+
+    while (!current_svcs.empty()) {
+        std::list<service_record *> next_svcs;
+        ++current_depth;
+
+        // For each service currently with topology_index of 0 (i.e. all services in the
+        // current_svcs list), decrement topology_index of its dependencies and, for any that
+        // also reach 0, put them in the next_svcs list (and set their depth value).
+        while (!current_svcs.empty()) {
+            service_record *cur_svc = current_svcs.front();
+            current_svcs.erase(current_svcs.begin());
+            for (auto &dep : cur_svc->dependencies) {
+                if (dep.dep_type == dependency_type::AFTER) continue;
+                if (dep.dep_type == dependency_type::BEFORE) continue;
+                service_record *dep_svc = find_service_or_null(dep.name);
+                if (dep_svc == nullptr) continue;
+                if (--(dep_svc->topology_index) == 0) {
+                    dep_svc->dep_depth = current_depth;
+                    if (current_depth > MAX_DEP_DEPTH) {
+                        std::cerr << "Service '" << dep_svc->name << "' exceeds maximum allowed "
+                                "dependency depth (" << MAX_DEP_DEPTH << ").\n";
+                    }
+                    next_svcs.push_back(dep_svc);
+                }
+            }
+        }
+
+        current_svcs = std::move(next_svcs);
+        next_svcs.clear();
+    }
+
+    // Check for circular dependencies.
+    // Chain of services linked by dependency; each service is paired with the index of the
+    // current dependency (i.e. the dependency that will be/has been put next in the chain).
     std::vector<std::tuple<service_record *, size_t>> service_chain;
 
     for (size_t i = 0; i < num_services_to_check; ++i) {
-        service_record *root = service_set[services_to_check[i]];
+        service_record *root = service_set[services_to_check[i].name];
         if (!root) continue;
         if (root->visited) continue;
 
         // invariant: service_chain is empty
         service_chain.emplace_back(root, 0);
 
-        // Depth first traversal. If we find a link (dependency) on a service already visited (but not
-        // marked as cycle-free), we know then that we've found a cycle.
+        // Depth first traversal. If we find a link (dependency) on a service already visited (but
+        // not marked as cycle-free), we know then that we've found a cycle.
         while (true) {
             auto n = service_chain.size() - 1;
             auto &last = service_chain[n];
             service_record *last_record = std::get<0>(last);
             size_t &index = std::get<1>(last);
             if (index >= last_record->dependencies.size()) {
-                // Processed all dependencies, go back up:
+                // Processed all dependencies, drop the current end of the chain (and mark it cycle free):
                 last_record->cycle_free = true;
                 service_chain.pop_back();
                 if (n == 0) break;
@@ -398,7 +492,7 @@ int main(int argc, char **argv)
                 ++prev_index;
                 continue;
             }
-            // Down the tree:
+            // Check if the current dependency marks a cycle:
             auto dep_it = std::next(last_record->dependencies.begin(), index);
             service_record *next_link = service_set[dep_it->name];
             if (next_link == nullptr) {
@@ -406,7 +500,11 @@ int main(int argc, char **argv)
                 continue;
             }
             if (next_link->visited) {
-                if (!next_link->cycle_free) {
+                if (next_link->cycle_free) {
+                    ++index;
+                    continue;
+                }
+                else {
                     // We've found a cycle. Clear entries before the beginning of the cycle, then
                     // exit the loop.
                     auto first = std::find_if(service_chain.begin(), service_chain.end(),
@@ -488,9 +586,10 @@ static void report_service_description_exc(service_description_exc &exc)
     }
 }
 
-static void report_error(std::system_error &exc, const std::string &service_name)
+static void report_error(dio::iostream_system_err &exc, const std::string &service_name)
 {
-    std::cerr << "Service '" << service_name << "', error reading service description: " << exc.what() << "\n";
+    std::cerr << "Service '" << service_name << "', error reading service description: "
+            << strerror(exc.get_errno()) << "\n";
     errors_found = true;
 }
 
@@ -528,7 +627,7 @@ static void process_dep_dir(const char *servicename,
     dirent *dent = readdir(depdir);
     while (dent != nullptr) {
         char *name = dent->d_name;
-        if (name[0] != '.') {
+        if (dinit_load::validate_service_name(name)) {
             deplist.emplace_back(name, dep_type);
         }
         dent = readdir(depdir);
@@ -555,10 +654,10 @@ service_record *load_service(service_set_t &services, const std::string &name,
 
     string_view base_name = name;
 
-    string service_arg;
+    const char *service_arg = nullptr;
     auto at_pos = name.find('@');
     if (at_pos != string::npos) {
-    	service_arg = name.substr(at_pos + 1);
+    	service_arg = (&name[at_pos]) + 1;
     	base_name = string_view(name.data(), at_pos);
     }
 
@@ -638,9 +737,9 @@ service_record *load_service(service_set_t &services, const std::string &name,
                     };
 
                     try {
-                        process_service_line(settings, name.c_str(), service_arg.c_str(), line,
-                        		input_pos, setting, op, i, end, load_service_n, process_dep_dir_n,
-								resolve_var);
+                        process_service_line(settings, name.c_str(), service_arg, line, input_pos,
+                                setting, op, i, end, load_service_n, process_dep_dir_n,
+                                resolve_var);
                     }
                     catch (service_description_exc &exc) {
                         if (exc.service_name.empty()) {
@@ -649,12 +748,12 @@ service_record *load_service(service_set_t &services, const std::string &name,
                         report_service_description_exc(exc);
                     }
                 },
-                service_arg.c_str(), resolve_var,
+                service_arg, resolve_var,
                 [](string::iterator i, string::iterator e) -> void {
                     // TODO: check valid (known) meta commands
                 });
     }
-    catch (std::system_error &sys_err)
+    catch (dio::iostream_system_err &sys_err)
     {
         report_error(sys_err, name);
         throw service_load_exc(name, input_stack.current_file_name() + ": error while reading service description");
@@ -704,18 +803,18 @@ service_record *load_service(service_set_t &services, const std::string &name,
                                 + " (line " + std::to_string(line_num) + ")");
             };
 
-            read_env_file_inline(settings.env_file.c_str(), env_resolve_fd.get(), false, srv_env, true,
-                    log_inv_env_setting, log_bad_env_command);
+            read_env_file_inline(settings.env_file.c_str(), env_resolve_fd.get(), false, srv_env,
+                    true, log_inv_env_setting, log_bad_env_command);
         }
-        catch (const std::system_error &se) {
+        catch (const dio::iostream_system_err &se) {
             report_service_description_err(name, std::string("could not load environment file: ")
-                    + se.what());
+                    + strerror(se.get_errno()));
         }
     }
 
     renvmap = srv_env.build(menv);
 
-    settings.finalise(report_err, nullptr, report_lint, resolve_var);
+    settings.finalise(report_err, service_arg, report_lint, resolve_var);
 
     if (!settings.working_dir.empty()) {
         service_wdir = settings.working_dir;

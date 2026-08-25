@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <string>
 #include <fstream>
-#include <locale>
 #include <limits>
 #include <list>
 #include <utility>
@@ -25,23 +24,6 @@
 using string = std::string;
 using string_iterator = std::string::iterator;
 
-// Perform environment variable substitution on a command line or other setting.
-//   line -  the string storing the command and arguments
-//   offsets - the [start,end) pair of offsets of the command and each argument within the string
-//
-// throws:  std::bad_alloc, std::length_error, service_description_exc
-static void do_env_subst(const char *setting_name, ha_string &line,
-        std::list<std::pair<unsigned,unsigned>> &offsets,
-        environment::env_map const &envmap, const char *arg)
-{
-    using namespace dinit_load;
-    std::string line_s = std::string(line.c_str(), line.length());
-    value_var_subst(setting_name, line_s, offsets, [&](const std::string &name) {
-        return resolve_env_var(name, envmap);
-    }, arg);
-    line = line_s;
-}
-
 // Process a dependency directory - filenames contained within correspond to service names which
 // are loaded and added as a dependency of the given type. Expected use is with a directory
 // containing symbolic links to other service descriptions, but this isn't required.
@@ -64,10 +46,10 @@ static void process_dep_dir(dirload_service_set &sset,
     }
 
     errno = 0;
-    dirent * dent = readdir(depdir);
+    dirent *dent = readdir(depdir);
     while (dent != nullptr) {
-        char * name =  dent->d_name;
-        if (name[0] != '.') {
+        char *name =  dent->d_name;
+        if (dinit_load::validate_service_name(name)) {
             try {
                 service_record * sr = sset.load_service(name);
                 deplist.emplace_back(sr, dep_type);
@@ -90,9 +72,10 @@ static void process_dep_dir(dirload_service_set &sset,
     closedir(depdir);
 }
 
-service_record * dirload_service_set::load_service(const char * name, const service_record *avoid_circular)
+service_record * dirload_service_set::load_service(const char * name,
+        const service_record *avoid_circular, int recursion_depth)
 {
-    return load_reload_service(name, nullptr, avoid_circular);
+    return load_reload_service(name, nullptr, avoid_circular, recursion_depth);
 }
 
 service_record * dirload_service_set::reload_service(service_record * service)
@@ -208,24 +191,14 @@ static void update_command_and_dependencies(base_process_service *service,
         dinit_load::service_settings_wrapper<prelim_dep> &settings,
         std::list<service_dep> &before_deps)
 {
-    // Get the current command parts
-    ha_string orig_cmd; std::vector<const char *> orig_arg_parts;
-    service->get_command(orig_cmd, orig_arg_parts);
-
-    // Separate the new command parts and set
+    // Separate the new command parts and set (may fail)
     std::vector<const char *> cmd_arg_parts = separate_args(settings.command, settings.command_offsets);
+
+    // Update dependencies (may fail)
+    update_depenencies(service, settings, before_deps);
+
+    // Now we can safely set the command (failure not possible since we move the parts into place).
     service->set_command(std::move(settings.command), std::move(cmd_arg_parts));
-
-    try {
-        update_depenencies(service, settings, before_deps);
-    }
-    catch (...) {
-        // restore original command
-        service->set_command(std::move(orig_cmd), std::move(orig_arg_parts));
-
-        // re-throw the exception
-        throw;
-    }
 }
 
 // Check that the provided settings are compatible / ok to be applied to the specified (already loaded)
@@ -254,7 +227,8 @@ static bool check_settings_for_reload(service_record *service,
 
         // Check validity of dependencies (if started, regular deps must be started)
         for (auto &new_dep : settings.depends) {
-            if (new_dep.dep_type == dependency_type::REGULAR) {
+            if (new_dep.dep_type == dependency_type::REGULAR
+                    || new_dep.dep_type == dependency_type::PREPARED_BY) {
                 if (new_dep.to->get_state() != service_state_t::STARTED) {
                     throw service_load_exc(name,
                             std::string("cannot add non-started dependency '")
@@ -314,8 +288,8 @@ static bool check_settings_for_reload(service_record *service,
     return create_new_record;
 }
 
-service_record * dirload_service_set::load_reload_service(const char *fullname, service_record *reload_svc,
-        const service_record *avoid_circular)
+service_record *dirload_service_set::load_reload_service(const char *fullname,
+        service_record *reload_svc, const service_record *avoid_circular, int recursion_depth)
 {
     // Load a new service, or reload an already-loaded service.
 
@@ -361,13 +335,15 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
     using std::ifstream;
     using std::ios;
     using std::ios_base;
-    using std::locale;
-    using std::isspace;
 
     using std::list;
     using std::pair;
 
     using namespace dinit_load;
+
+    if (recursion_depth == MAX_DEP_DEPTH) {
+        throw service_load_exc(fullname, "maximum recursion depth exceeded");
+    }
 
     const auto *argp = strchr(fullname, '@');
     if (!argp) argp = fullname + strlen(fullname);
@@ -434,16 +410,19 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
 
     fd_holder sdf_parent_fd = sdf_fds.first;
 
+    struct timespec mod_time = {};
+
+    {
+        struct stat file_stats;
+        if (fstat(sdf_fds.second, &file_stats) == 0) {
+            mod_time = get_timespec(file_stats);
+        }
+    }
+
     service_file.set_fd(sdf_fds.second);
     service_file.check_buf();
-
     service_settings_wrapper<prelim_dep> settings;
     service_record *consumer_of_svc = nullptr;
-
-    string line;
-    // getline can set failbit if it reaches end-of-file, we don't want an exception in that case. There's
-    // no good way to handle an I/O error however, so we'll have exceptions thrown on badbit:
-    //service_file.exceptions(ios::badbit);
 
     bool create_new_record = true;
 
@@ -532,7 +511,7 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
 
                     auto load_service_n = [&](const string &dep_name) -> service_record * {
                         try {
-                            return load_service(dep_name.c_str(), reload_svc);
+                            return load_service(dep_name.c_str(), reload_svc, recursion_depth + 1);
                         }
                         catch (service_description_exc &sle) {
                             log_service_load_failure(sle);
@@ -554,6 +533,25 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
             throw service_load_exc(name, msg);
         };
 
+        dep_depth_updater depth_updates;
+
+        if (reload_svc != nullptr) {
+            // Update dependency depth counts (and abort if too high)
+            depth_updates.add_potential_update(reload_svc);
+            depth_updates.process_updates();
+        }
+        else {
+            // Not reloading, so calculate a fresh dependency depth
+            unsigned my_depth = 0;
+            for (auto &dep : settings.depends) {
+                my_depth = std::min(my_depth, dep.to->get_dep_depth() + 1);
+            }
+
+            if (my_depth >= MAX_DEP_DEPTH) {
+                throw service_load_exc(fullname, "maximum recursion depth exceeded");
+            }
+        }
+
         // Fill user vars before reading env file
         if (settings.export_passwd_vars) {
             fill_environment_userinfo(settings.run_as_uid, name, srv_env);
@@ -570,8 +568,9 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
             fd_holder env_resolve_fd = std::move(settings.env_file_dir_fd);
             try {
                 read_env_file(settings.env_file.c_str(), env_resolve_fd.get(), false, srv_env, true);
-            } catch (const std::system_error &se) {
-                throw service_load_exc(name, std::string("could not load environment file: ") + se.what());
+            } catch (const dio::iostream_system_err &se) {
+                throw service_load_exc(name, std::string("could not load environment file: ")
+                        + strerror(se.get_errno()));
             }
         }
 
@@ -705,14 +704,12 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
                 check_cycle(settings.depends, before_svc, name);
             }
             else {
-                bool before_svc_added = false;
                 try {
                     before_svc = new placeholder_service(this, before_ent);
                     add_service(before_svc);
-                    before_svc_added = true;
                 }
                 catch (...) {
-                    if (before_svc_added) remove_service(before_svc);
+                    // (Service wasn't added to set)
                     delete before_svc;
                     throw;
                 }
@@ -724,8 +721,6 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
         }
 
         if (service_type == service_type_t::PROCESS) {
-            do_env_subst("command", settings.command, settings.command_offsets, srv_envmap, argval);
-            do_env_subst("stop-command", settings.stop_command, settings.stop_command_offsets, srv_envmap, argval);
             std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
             process_service *rvalps;
             if (create_new_record) {
@@ -777,8 +772,6 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
             #endif
         }
         else if (service_type == service_type_t::BGPROCESS) {
-            do_env_subst("command", settings.command, settings.command_offsets, srv_envmap, argval);
-            do_env_subst("stop-command", settings.stop_command, settings.stop_command_offsets, srv_envmap, argval);
             std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
             bgproc_service *rvalps;
             if (create_new_record) {
@@ -826,8 +819,6 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
             settings.onstart_flags.runs_on_console = false;
         }
         else if (service_type == service_type_t::SCRIPTED) {
-            do_env_subst("command", settings.command, settings.command_offsets, srv_envmap, argval);
-            do_env_subst("stop-command", settings.stop_command, settings.stop_command_offsets, srv_envmap, argval);
             std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
             scripted_service *rvalps;
             if (create_new_record) {
@@ -878,8 +869,7 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
                 if (service_type == service_type_t::INTERNAL) {
                     rval = new service_record(this, string(fullname), service_type, settings.depends);
                 }
-                else {
-                    /* TRIGGERED */
+                else /* (service_type == TRIGGERED) */ {
                     rval = new triggered_service(this, string(fullname), service_type, settings.depends);
                 }
                 settings.depends.clear();
@@ -898,6 +888,11 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
                 settings.socket_uid, settings.socket_gid);
         rval->set_chain_to(std::move(settings.chain_to_name));
         rval->set_environment(std::move(srv_env));
+        rval->set_file_mod_time(mod_time);
+
+        if (reload_svc != nullptr && create_new_record) {
+            rval->set_dep_depth(reload_svc->get_dep_depth());
+        }
 
         if (create_new_record) {
             // switch dependencies on old record so that they refer to the new record
@@ -966,11 +961,13 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
             // new service
             auto &dep_list_prev = orig_svc->get_dependencies();
             auto &dep_list = rval->get_dependencies();
-            for (auto i = dep_list_prev.begin(); i != dep_list_prev.end(); ++i) {
+            for (auto i = dep_list_prev.begin(); i != dep_list_prev.end(); ) {
                 if (i->dep_type == dependency_type::BEFORE) {
                     i->set_from(rval);
                     dep_list.splice(dep_list.end(), dep_list_prev, i++);
-                    continue;
+                }
+                else {
+                    ++i;
                 }
             }
 
@@ -1009,6 +1006,8 @@ service_record * dirload_service_set::load_reload_service(const char *fullname, 
                 consumer_of_svc->set_log_consumer(psvc);
             }
         }
+
+        depth_updates.commit();
 
         return rval;
     }

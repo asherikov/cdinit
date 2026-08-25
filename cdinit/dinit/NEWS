@@ -1,3 +1,96 @@
+== Version 0.22.1 (beta release #12) - July 2026
+
+This is purely a bug-fix release, fixing a small number of minor but potentially irritating bugs
+that have been discovered during ongoing testing since the previous release.
+
+In the absence of further major bugs, the next release is (yet again) expected to be 1.0, with a
+release candidate made available prior.
+
+Thanks to all sponsors and contributors.
+
+Fixes:
+ * In "dinitctl", for the "enable" and "disable" subcommands, perform variable substitution on the
+   "waits-for.d" setting value which is read for the "from" service.
+ * In "dinit-check", perform variable substitution for a range of different setting values.
+
+Build improvements:
+ * 'configure' no longer assumes a cross-build if the build system compiler (CXX_FOR_BUILD) is the
+   same as the host compiler (CXX) and the compilation flags for both are the same. Implemented
+   by Mobin Aydinfar.
+
+== Version 0.22.0 (beta release #11) - May 2026
+
+This is primarily a bug-fix release, resolving a number of small but significant bugs that have
+discovered during ongoing testing since the previous release.
+
+In the absence of major bugs, the next release is expected to be 1.0. (Of course, we've said that
+before...)
+
+Thanks to sponsors: Paweł Zmarzły (pzmarzly), Wesley Moore (wezm),
+M. Herdiansyah (konimex), Coleman McFarland (dontlaugh), saolof, and private sponsors.
+
+Changes:
+ * A new dependency type, "prepared-by", is available. It is largely equivalent to "depends-on"
+   but a restart of the dependent will also restart the dependency, making it useful for
+   performing cleanup or preparation actions that need to happen between each execution of a
+   service process.
+
+Fixes:
+ * (Linux) ignore failure to write the "nice" value to /proc/self/autogroup. Normally if a "nice"
+   value is specified it is also used as the autogroup priority, since otherwise (in the presence
+   of the autogrouping feature) it has limited effect. However, this apparently fails for
+   unprivileged execution (dinit run as user session service manager).
+ * Avoid creation of null reference in dinitctl on offline enable/disable of a service. This
+   triggered an assertion when dinit was built with standard library hardening features available
+   in libstdc++.
+ * Fix an issue with "before" links which could lead to dangling pointers on service load in
+   certain circumstances.
+ * Fix an issue which could cause scripted services "start" commands to run twice. Reported by
+   Artix user omut; thanks to omut and capezotte for help in tracking down the cause.
+ * Fix an issue in dinit-check which caused a segmentation fault when a service was specified as a
+   "consumer-of" a non-existing service (Mobin Aydinfar). 
+
+== Version 0.21.0 (beta release #10) - March 2026
+
+This is an interim release to fix a few serious (but rarely encountered) bugs that have been
+discovered since (but originating prior to) the 0.20.0 release. A small number of other changes
+have also been included.
+
+Thanks to sponsors: Paweł Zmarzły (pzmarzly), Wesley Moore (wezm),
+M. Herdiansyah (konimex), Coleman McFarland (dontlaugh), q66, saolof, and private sponsors.
+Thanks also to one-time sponsor leejm516. 
+
+Changes:
+ * "dinitctl start" and "dinitctl restart" will now issue a warning if the service description
+   file for the specified service is out-of-date (i.e. if it has changed since it was loaded by
+   dinit). (The warning includes a hint to use "dinitctl reload").
+ * The dependency graph now has a limit of 32 levels of dependency. This limit is designed to
+   prevent problems that could otherwise occur with an excessive dependency depth, which normally
+   only occurs if there is a mistake in the service descriptions. The limit is enforced when
+   dependencies are loaded or altered, and is checked by dinit-check.
+ * Service names are now validated, with only a specific set of punctuation characters now being
+   allowed in service names; '.', '_' and '-' are allowed ('.' is not allowed as a first
+   character). '@' remains valid to separate a service name from service arguments. Control
+   characters are not allowed.
+
+Build changes:
+ * Added the CPPFLAGS_LIBCAP build variable, which can be used to supply any additional
+   preprocessor arguments (such as to specify include directories) required for use of libcap.
+ * Fix detection of libcap ('-lcap') by configure in some cases.
+
+Fixes:
+ * Fix an issue causing a segfault if the console was issued a hangup (via vhangup(2) or similar).
+ * Fix a problem where the service command became corrupted if an attempt to reload a service was
+   rejected due to introducing a dependency cycle.
+ * Fix enabling (via "dinitctl enable") services with an argument; this was incorrectly issuing an
+   error.
+ * Fix a use-after-free on some error paths, which theoretically could have displayed garbled
+   setting names (but in practice apparently had no effect).
+
+Extra contributions:
+ * iacore, Wateir, and Aicaya Maro have contributed/updated shell completions and other utilities,
+   as found in the "contrib" directory in the source tree.
+
 == Version 0.20.0 (beta release #9)
 
 This release fully incorporates the incoming feature contributions that were made during the

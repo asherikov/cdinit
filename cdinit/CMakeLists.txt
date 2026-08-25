@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.8.0)
+cmake_minimum_required(VERSION 3.10.0)
 project(cdinit CXX)
 
 
@@ -13,14 +13,22 @@ set(DINIT_SBINDIR "/sbin")
 set(DINIT_SYSCONTROLSOCKET "") # should be specified in command line
 set(DINIT_VERSION "0.19.4")
 
-add_executable(mconfig-gen
-    dinit/build/tools/mconfig-gen.cc
-)
-
-add_custom_command(
-    COMMAND "${CMAKE_BINARY_DIR}/mconfig-gen" DEFAULT_AUTO_RESTART=NEVER SBINDIR=${DINIT_SBINDIR} SYSCONTROLSOCKET=${DINIT_SYSCONTROLSOCKET} VERSION=${DINIT_VERSION} > ${DINIT_CONFIG_HEADER}
-    DEPENDS mconfig-gen
-    OUTPUT ${DINIT_CONFIG_HEADER}
+file(WRITE "${DINIT_CONFIG_HEADER}"
+"#ifndef DINIT_MCONFIG_H\n\
+#define DINIT_MCONFIG_H 1\n\
+\n\
+#define DEFAULT_AUTO_RESTART NEVER\n\
+#define USE_INITGROUPS 1\n\
+\n\
+constexpr static char DINIT_VERSION[] = \"${DINIT_VERSION}\";\n\
+constexpr static char SYSCONTROLSOCKET[] = \"${DINIT_SYSCONTROLSOCKET}\";\n\
+constexpr static char BINDIR[] = \"/usr/local/bin\";\n\
+constexpr static char SBINDIR[] = \"${DINIT_SBINDIR}\";\n\
+constexpr static char SHUTDOWN_PREFIX[] = \"\";\n\
+constexpr static unsigned DEFAULT_START_TIMEOUT = 60;\n\
+constexpr static unsigned DEFAULT_STOP_TIMEOUT = 10;\n\
+\n\
+#endif\n"
 )
 #########################
 
@@ -40,7 +48,6 @@ add_executable(cdinitctl
     dinit/src/dinit-iostream.cc
     dinit/src/options-processing.cc
     dinit/src/settings.cc
-    ${DINIT_CONFIG_HEADER}
 )
 
 add_executable(cdinitcheck
@@ -49,12 +56,10 @@ add_executable(cdinitcheck
     dinit/src/dinit-iostream.cc
     dinit/src/options-processing.cc
     dinit/src/settings.cc
-    ${DINIT_CONFIG_HEADER}
 )
 
 add_executable(cdinitmonitor
     dinit/src/dinit-monitor.cc
-    ${DINIT_CONFIG_HEADER}
 )
 
 add_executable(cdinit
@@ -72,7 +77,6 @@ add_executable(cdinit
     dinit/src/options-processing.cc
     dinit/src/dinit-env.cc
     dinit/src/settings.cc
-    ${DINIT_CONFIG_HEADER}
 )
 #########################
 

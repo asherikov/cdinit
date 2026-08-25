@@ -18,7 +18,7 @@ using namespace dinit_cptypes;
 namespace {
     // Control protocol minimum compatible version and current version:
     constexpr uint16_t min_compat_version = 1;
-    constexpr uint16_t cp_version = 5;
+    constexpr uint16_t cp_version = 6;
 
     // check for value in a set
     template <typename T, int N, typename U>
@@ -98,6 +98,8 @@ bool control_conn_t::process_packet()
             return process_service_status();
         case cp_cmd::SERVICESTATUS5:
             return process_service_status5();
+        case cp_cmd::SERVICESTATUS6:
+            return process_service_status6();
         case cp_cmd::ADD_DEP:
             return add_service_dep();
         case cp_cmd::REM_DEP:
@@ -163,6 +165,12 @@ bool control_conn_t::process_find_load(cp_cmd pktType)
     service_record * record = nullptr;
     
     string service_name = rbuf.extract_string(3, srvname_len);
+    if (!dinit_load::validate_service_name(service_name)) {
+        char badreqRep[] = { (char)cp_rply::BADREQ };
+        if (!queue_packet(badreqRep, 1)) return false;
+        bad_conn_close = true;
+        return true;
+    }
 
     // Clear the packet from the buffer
     rbuf.consume(chklen);
@@ -270,7 +278,8 @@ bool control_conn_t::check_dependents(service_record *service, bool &had_depende
     size_t num_depts = 0;
 
     for (service_dep *dep : service->get_dependents()) {
-        if (dep->dep_type == dependency_type::REGULAR && dep->holding_acq) {
+        if (value(dep->dep_type).is_in(dependency_type::REGULAR, dependency_type::PREPARED_BY)
+                && dep->holding_acq) {
             num_depts++;
             // find or allocate a service handle
             handle_t dept_handle = allocate_service_handle(dep->get_from());
@@ -696,6 +705,15 @@ static void fill_status_buffer5(char *buffer, service_record *service)
     }
 }
 
+constexpr static unsigned STATUS_BUFFER6_SIZE = 6 + 2 * sizeof(int) + sizeof(struct timespec);
+
+static void fill_status_buffer6(char *buffer, service_record *service)
+{
+    fill_status_buffer5(buffer, service);
+    struct timespec mod_time = service->get_file_mod_time();
+    memcpy(buffer + 6 + 2 * sizeof(int), &mod_time, sizeof(mod_time));
+}
+
 bool control_conn_t::list_services()
 {
     rbuf.consume(1); // clear request packet
@@ -842,6 +860,38 @@ bool control_conn_t::process_service_status5()
     return queue_packet(std::move(pkt_buf));
 }
 
+bool control_conn_t::process_service_status6()
+{
+    constexpr int pkt_size = 1 + sizeof(handle_t);
+    if (rbuf.get_length() < pkt_size) {
+        chklen = pkt_size;
+        return true;
+    }
+
+    handle_t handle;
+    rbuf.extract(&handle, 1, sizeof(handle));
+    rbuf.consume(pkt_size);
+    chklen = 0;
+
+    service_record *service = find_service_for_key(handle);
+    if (service == nullptr || service->get_name().length() > std::numeric_limits<uint16_t>::max()) {
+        char nak_rep[] = { (char)cp_rply::NAK };
+        return queue_packet(nak_rep, 1);
+    }
+
+    // Reply:
+    // 1 byte packet type = cp_rply::SERVICESTATUS
+    // 1 byte reserved ( = 0)
+    // STATUS_BUFFER6_SIZE bytes status
+
+    std::vector<char> pkt_buf(2 + STATUS_BUFFER6_SIZE);
+    pkt_buf[0] = (char)cp_rply::SERVICESTATUS;
+    pkt_buf[1] = 0;
+    fill_status_buffer6(pkt_buf.data() + 2, service);
+
+    return queue_packet(std::move(pkt_buf));
+}
+
 bool control_conn_t::add_service_dep(bool do_enable)
 {
     // 1 byte packet type
@@ -922,7 +972,7 @@ bool control_conn_t::add_service_dep(bool do_enable)
     dep_queue.clear();
 
     bool dep_exists = false;
-    service_dep * dep_record = nullptr;
+    service_dep *dep_record = nullptr;
 
     // Prevent creation of duplicate dependency:
     for (auto &dep : from_service->get_dependencies()) {
@@ -938,7 +988,19 @@ bool control_conn_t::add_service_dep(bool do_enable)
     if (!dep_exists) {
         // Create dependency:
         dep_record = &(from_service->add_dep(to_service, dep_type));
-        services->process_queues();
+
+        // Update dependency depths:
+        try {
+            dep_depth_updater updater;
+            updater.add_potential_update(from_service);
+            updater.process_updates();
+            updater.commit();
+        }
+        catch (...) {
+            from_service->rm_dep(*dep_record);
+            services->process_queues();
+            throw;
+        }
     }
 
     if (do_enable && contains({service_state_t::STARTED, service_state_t::STARTING},
@@ -946,8 +1008,10 @@ bool control_conn_t::add_service_dep(bool do_enable)
         // The dependency record is activated: mark it as holding acquisition of the dependency, and start
         // the dependency.
         if (!services->is_shutting_down()) {
-            dep_record->get_from()->start_dep(*dep_record);
-            services->process_queues();
+            if (!dep_record->holding_acq) { // (skip if already holding started)
+                dep_record->get_from()->start_dep(*dep_record);
+                services->process_queues();
+            }
         }
     }
 
@@ -996,6 +1060,36 @@ bool control_conn_t::rm_service_dep()
         bad_conn_close = true;
     }
     dependency_type dep_type = static_cast<dependency_type>(dep_type_int);
+
+    // Recalculate dependency depth as if the dependency has already been removed:
+    unsigned orig_depth = from_service->get_dep_depth();
+    unsigned new_depth = 0;
+    bool dep_seen = false;
+    for (auto &dep : from_service->get_dependencies()) {
+        if (!dep_seen && dep.get_to() == to_service && dep.dep_type == dep_type) {
+            dep_seen = true;
+        }
+        else {
+            new_depth = std::min(new_depth, dep.get_to()->get_dep_depth() + 1);
+        }
+    }
+
+    // Update depth of all ancestors (including transitive):
+    if (new_depth != orig_depth) {
+        try {
+            from_service->set_dep_depth(new_depth);
+            dep_depth_updater updater;
+            for (auto *dept : from_service->get_dependents()) {
+                updater.add_potential_update(dept->get_from());
+            }
+            updater.process_updates();
+            updater.commit();
+        }
+        catch (...) {
+            from_service->set_dep_depth(orig_depth);
+            throw;
+        }
+    }
 
     // Remove dependency:
     bool did_remove = from_service->rm_dep(to_service, dep_type);
@@ -1326,6 +1420,61 @@ bool control_conn_t::process_query_dsc_dir()
     return true;
 }
 
+// Get current directory and store it at the specified position in a vector. The specified
+// position may be beyond the current length of the vector. A null terminator is *not* appended.
+// Parameters:
+//   vec - the vector to store the current directory path into.
+//   curpos - the position within vec to store the current directory path; must be no greater than
+//            the vector's maximum size (as per vec.max_size()).
+// Returns:
+//   true if successful, false (with errno set) otherwise
+// Throws:
+//   std::bad_alloc
+static bool get_cwd_dinit(std::vector<char> &vec, std::size_t curpos)
+{
+#ifdef PATH_MAX
+        uint32_t try_path_size = PATH_MAX;
+#else
+        uint32_t try_path_size = 2048;
+#endif
+
+    char *wd;
+    while (true) {
+        std::size_t total_size = curpos + std::size_t(try_path_size);
+        if (total_size < curpos || total_size > vec.max_size()) {
+            // Overflow. In theory we could now limit to vec.max_size(), but the size must already
+            // be crazy long; let's abort.
+            errno = ENOMEM;
+            vec.resize(curpos);
+            vec.shrink_to_fit();
+            return false;
+        }
+        vec.resize(total_size);
+        wd = getcwd(vec.data() + curpos, try_path_size);
+        if (wd != nullptr) break;
+        if (errno != ERANGE) {
+            vec.resize(curpos);
+            vec.shrink_to_fit();
+            return false;
+        }
+
+        // Keep doubling the path size we try until it's big enough, or we get numeric overflow
+        uint32_t new_try_path_size = try_path_size * uint32_t(2u);
+        if (new_try_path_size < try_path_size) {
+            // Overflow.
+            errno = ENOMEM;
+            vec.resize(curpos);
+            vec.shrink_to_fit();
+            return false;
+        }
+        try_path_size = new_try_path_size;
+    }
+
+    uint32_t wd_len = std::strlen(vec.data() + curpos);
+    vec.resize(curpos + std::size_t(wd_len));
+    return true;
+}
+
 bool control_conn_t::query_load_mech()
 {
     rbuf.consume(1);
@@ -1342,7 +1491,7 @@ bool control_conn_t::query_load_mech()
         //   uint32_t number of directories
         //
         //  Followed by daemon CWD:
-        //     uint32_t length
+        //     uint32_t length (or 0 if not available)
         //     n bytes  (directory)
         //
         //  Followed by N directories:
@@ -1360,36 +1509,9 @@ bool control_conn_t::query_load_mech()
         // Our current working directory, which above are relative to:
         // leave sizeof(uint32_t) for size, which we'll fill in afterwards:
         std::size_t curpos = reppkt.size() + sizeof(uint32_t);
-#ifdef PATH_MAX
-        uint32_t try_path_size = PATH_MAX;
-#else
-        uint32_t try_path_size = 2048;
-#endif
-        char *wd;
-        while (true) {
-            std::size_t total_size = curpos + std::size_t(try_path_size);
-            if (total_size < curpos) {
-                // Overflow. In theory we could now limit to size_t max, but the size must already
-                // be crazy long; let's abort.
-                char ack_rep[] = { (char)cp_rply::NAK };
-                return queue_packet(ack_rep, 1);
-            }
-            reppkt.resize(total_size);
-            wd = getcwd(reppkt.data() + curpos, try_path_size);
-            if (wd != nullptr) break;
+        get_cwd_dinit(reppkt, curpos);
 
-            // Keep doubling the path size we try until it's big enough, or we get numeric overflow
-            uint32_t new_try_path_size = try_path_size * uint32_t(2u);
-            if (new_try_path_size < try_path_size) {
-                // Overflow.
-                char ack_rep[] = { (char)cp_rply::NAK };
-                return queue_packet(ack_rep, 1);
-            }
-            try_path_size = new_try_path_size;
-        }
-
-        uint32_t wd_len = std::strlen(reppkt.data() + curpos);
-        reppkt.resize(curpos + std::size_t(wd_len));
+        uint32_t wd_len = reppkt.size() - curpos;
         std::memcpy(reppkt.data() + curpos - sizeof(uint32_t), &wd_len, sizeof(wd_len));
 
         // Each directory in the load path:

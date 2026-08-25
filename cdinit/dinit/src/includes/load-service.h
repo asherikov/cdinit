@@ -19,6 +19,7 @@
 #include <pwd.h>
 
 #include <dinit-env.h>
+#include <dinit-settings.h>
 #include <dinit-utmp.h>
 #include <dinit-util.h>
 #include <dinit-iostream.h>
@@ -34,6 +35,9 @@
 #if SUPPORT_IOPRIO
 #include <linux/ioprio.h>
 #endif
+
+// Maximum dependency depth
+constexpr int MAX_DEP_DEPTH = 32;
 
 struct service_flags_t
 {
@@ -130,7 +134,7 @@ class service_not_found : public service_load_exc
 class service_load_error : public service_load_exc
 {
     public:
-    service_load_error(const std::string &service_name, std::string &&path, int fail_errno)
+    service_load_error(const std::string &service_name, const std::string &path, int fail_errno)
         : service_load_exc(service_name, path + ": " + strerror(fail_errno))
     {
     }
@@ -226,12 +230,6 @@ class service_description_exc : public service_load_exc
     {
     }
 
-    service_description_exc(const std::string &file_name, unsigned line_num,
-            std::string &&exc_info)
-            : service_load_exc(std::move(exc_info)), input_pos(file_name, line_num)
-    {
-    }
-
     service_description_exc(const char *setting_name, std::string &&exc_info)
             : service_load_exc(std::move(exc_info)), setting_name(setting_name)
     {
@@ -266,45 +264,6 @@ using string_iterator = std::string::iterator;
 enum class setting_op_t {
     ASSIGN /* = */, COLON /* : */, PLUSASSIGN /* += */
 };
-
-// The setting ids
-enum class setting_id_t {
-    LAST = -1, // used to indicate end of settings
-    TYPE, COMMAND, WORKING_DIR, ENV_FILE, SOCKET_LISTEN, SOCKET_PERMISSIONS, SOCKET_UID,
-    SOCKET_GID, STOP_COMMAND, PID_FILE, DEPENDS_ON, DEPENDS_MS, WAITS_FOR, WAITS_FOR_D,
-    DEPENDS_ON_D, DEPENDS_MS_D, AFTER, BEFORE, LOGFILE, LOGFILE_PERMISSIONS, LOGFILE_UID,
-    LOGFILE_GID, LOG_TYPE, LOG_BUFFER_SIZE, CONSUMER_OF, RESTART, SMOOTH_RECOVERY, OPTIONS,
-    LOAD_OPTIONS, TERM_SIGNAL, TERMSIGNAL /* deprecated */, RESTART_LIMIT_INTERVAL, RESTART_DELAY,
-    RESTART_LIMIT_COUNT, STOP_TIMEOUT, START_TIMEOUT, RUN_AS, CHAIN_TO, READY_NOTIFICATION,
-    INITTAB_ID, INITTAB_LINE, NICE,
-    // Prefixed with SETTING_ to avoid name collision with system macros:
-    SETTING_RLIMIT_NOFILE, SETTING_RLIMIT_CORE, SETTING_RLIMIT_DATA, SETTING_RLIMIT_ADDRSPACE,
-    // Possibly unsupported depending on platform/build options:
-#if SUPPORT_CGROUPS
-    RUN_IN_CGROUP,
-#endif
-#if SUPPORT_CAPABILITIES
-    CAPABILITIES,
-    SECUREBITS,
-#endif
-#if SUPPORT_IOPRIO
-    IOPRIO,
-#endif
-#if SUPPORT_OOM_ADJ
-    OOM_SCORE_ADJ,
-#endif
-};
-
-struct setting_details {
-    const char *setting_str; // (may be null for blank entry)
-    setting_id_t setting_id;
-    bool supp_colon : 1; // supports ':' assignment
-    bool supp_assign : 1; // supports '=' assignment
-    bool supp_plus_assign : 1; // supports '+=' assignment operator
-    // Note: if '=' not supported but ':' is, '=' maps to ':' for backwards compatibility
-};
-
-extern setting_details all_settings[];
 
 // skip whitespace and embedded comments.
 inline string_iterator skip_comment(string_iterator i, string_iterator end, unsigned & count) noexcept
@@ -428,6 +387,35 @@ inline int signal_name_to_number(const std::string &signame) noexcept
         }
     }
     return sig;
+}
+
+// Check whether a string is valid as a service name (possibly including a service argument).
+inline bool validate_service_name(string_view name_str) noexcept
+{
+    // Should not be empty;
+    // Should not start with '.' nor '@';
+    // Should not contain (before '@'): any punctuation other than '.'/'_'/'-'
+
+    if (name_str.empty()) return false;
+    if (name_str[0] == '.') return false;
+    if (name_str[0] == '@') return false;
+
+    return true;
+
+    for (char c : name_str) {
+        if (c == '@') break; // anything can follow '@'
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-') {
+            // ok, allowed character.
+        }
+        else if (c >= 128) {
+            // potentially multi-byte encoded UTF-8 (or other encoding); we don't want to prohibit
+            // typical identifier characters used in a non-english setting, so allow.
+        }
+        else return false;
+    }
+
+    return true;
 }
 
 // Read a setting/variable name; return empty string if no valid name.
@@ -793,7 +781,7 @@ inline gid_t parse_gid_param(file_pos_ref input_pos, const std::string &param,
 
 // Parse a permissions mask parameter value, specified as an octal (such as 0600)
 inline int parse_perms(file_pos_ref input_pos, string &paramval, const std::string &servicename,
-        const char * paramname)
+        const char *paramname)
 {
     std::size_t ind = 0;
     try {
@@ -1431,7 +1419,21 @@ static void value_var_subst(const char *setting_name, std::string &line,
     value_var_subst(setting_name, line, offsets, var_lookup, argval);
 }
 
-// Reads a value while performing minimal argument expansion in it.
+// Reads a value while performing pre-load variable expansion (including argument expansion) in
+// it.
+// Parameters:
+//   setting_name - the name of the setting which the value is for; may be stored in exceptions
+//                  (so must have a suitable lifetime, generally should be a string constant).
+//   input_pos - the input position, used for error reporting (exceptions)
+//   i - iterator at beginning of value string (will be updated to end of setting value)
+//   end - iterator at end of value string
+//   argval - value of the service argument if any (or null otherwise)
+//   resolve_var - function to resolve named variables
+// Returns:
+//   The setting value after resolution.
+// Throws:
+//   service_description_exc (with service name unset) - for a syntax error in the setting value.
+//   May also propagate any exception thrown by resolve_var.
 template <typename resolve_var_t>
 inline string read_value_resolved(const char *setting_name, file_pos_ref input_pos, string_iterator &i,
         string_iterator end, const char *argval, const resolve_var_t &resolve_var)
@@ -1571,7 +1573,7 @@ class service_settings_wrapper
     //   report_lint - functor to report lint (default: don't report)
     //   var_subst - functor to resolve environment variable values
     // Throws:
-    //   service_description_exc, bad_alloc
+    //   service_description_exc, std::bad_alloc, std::length_error
     //
     // Note: we have the do_report_lint parameter to prevent code (and strings) being emitted for
     // lint checks even when the dummy_lint function is used. (Ideally the compiler would optimise
@@ -1715,6 +1717,13 @@ class service_settings_wrapper
             do_resolve("logfile", logfile);
             do_resolve("working-dir", working_dir);
             do_resolve("pid-file", pid_file);
+
+            std::string command_s = std::string(command.c_str(), command.length());
+            std::string stop_command_s = std::string(stop_command.c_str(), stop_command.length());
+            value_var_subst("command", command_s, command_offsets, var_subst, service_arg);
+            value_var_subst("stop-command", stop_command_s, stop_command_offsets, var_subst, service_arg);
+            command = command_s;
+            stop_command = stop_command_s;
         }
 
         // If socket_gid hasn't been explicitly set, but the socket_uid was specified as a name (and
@@ -1801,8 +1810,8 @@ class service_settings_wrapper
 //   lookup_var   : function to look up a variable value
 //
 // Throws:
-//  service_description_exc, std::bad_alloc, std::length_error (string too long; unlikely),
-//  std::system_error, anything thrown by lookup_var
+//  service_description_exc, service_load_error, std::bad_alloc,
+//  std::length_error (string too long; unlikely), anything thrown by lookup_var
 template <typename settings_wrapper,
     typename load_service_t,
     typename process_dep_dir_t,
@@ -1825,6 +1834,14 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         throw service_description_exc(name, "cannot use '+=' with setting '" + setting + "'", input_pos);
     }
 
+    // utility: validate a service name for a dependency, throw an exception on failure
+    auto validate_dep_name_x = [&](string &name){
+        if (!validate_service_name(name)) {
+            throw service_description_exc(name, std::string("invalid dependency name '")
+                    + name + "'", details->setting_str, input_pos);
+        }
+    };
+
     switch (details->setting_id) {
         case setting_id_t::COMMAND:
             read_setting_value(settings.command, setting_op, input_pos, i, end, &settings.command_offsets);
@@ -1833,7 +1850,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             settings.working_dir = read_setting_value(input_pos, i, end, nullptr);
             break;
         case setting_id_t::ENV_FILE:
-            settings.env_file = read_value_resolved(setting.c_str(), input_pos, i, end,
+            settings.env_file = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
             if (settings.env_file[0] != '/') {
                 // We need to duplicate the resolve-fd as it is owned by the input stack and will
@@ -1841,8 +1858,10 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 int rfd = input_pos.get_resolve_fd();
                 rfd = dup(rfd);
                 if (rfd == -1) {
-                    // TODO: throw a more bespoke exception (dio::-exception perhaps)
-                    throw std::system_error(errno, std::generic_category(), "dup");
+                    // Throwing a generic load_error is good enough; the error should relate to
+                    // inability to create a file descriptor (eg EMFILE or ENOMEM) and there's no
+                    // real point in indicating that this was for processing ENV_FILE.
+                    throw service_load_error(name, input_pos.get_file_name(), errno);
                 }
                 settings.env_file_dir_fd = rfd;
             }
@@ -1862,7 +1881,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             if (!cap_iab.get()) {
                 if (errno == ENOMEM) throw std::bad_alloc();
                 throw service_description_exc(name, "invalid capabilities: " + capabilities_str,
-                        "capabilities", input_pos);
+                        details->setting_str, input_pos);
             }
             settings.capabilities = std::move(cap_iab);
             break;
@@ -1898,7 +1917,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 }
                 else {
                     throw service_description_exc(name, "unknown securebits flag: " + secbit_txt,
-                            "securebits", input_pos);
+                            details->setting_str, input_pos);
                 }
             }
             break;
@@ -1934,8 +1953,9 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 settings.ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
             }
             else {
-                throw service_description_exc(name, "invalid value for ioprio: " + ioprio_str,
-                        "ioprio", input_pos);
+                throw service_description_exc(name, cts::literal("invalid value for ") +
+                        setting_str::str_ioprio + ": " + ioprio_str, details->setting_str,
+                        input_pos);
             }
             break;
         }
@@ -1955,20 +1975,20 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         case setting_id_t::SOCKET_PERMISSIONS:
         {
             string sock_perm_str = read_setting_value(input_pos, i, end, nullptr);
-            settings.socket_perms = parse_perms(input_pos, sock_perm_str, name, "socket-permissions");
+            settings.socket_perms = parse_perms(input_pos, sock_perm_str, name, details->setting_str);
             break;
         }
         case setting_id_t::SOCKET_UID:
         {
             string sock_uid_s = read_setting_value(input_pos, i, end, nullptr);
-            settings.socket_uid = parse_uid_param(input_pos, sock_uid_s, name, "socket-uid",
+            settings.socket_uid = parse_uid_param(input_pos, sock_uid_s, name, details->setting_str,
                     &settings.socket_uid_gid);
             break;
         }
         case setting_id_t::SOCKET_GID:
         {
             string sock_gid_s = read_setting_value(input_pos, i, end, nullptr);
-            settings.socket_gid = parse_gid_param(input_pos, sock_gid_s, name, "socket-gid");
+            settings.socket_gid = parse_gid_param(input_pos, sock_gid_s, name, details->setting_str);
             break;
         }
         case setting_id_t::STOP_COMMAND:
@@ -1980,61 +2000,81 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             break;
         case setting_id_t::DEPENDS_ON:
         {
-            string dependency_name = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string dependency_name = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
+            validate_dep_name_x(dependency_name);
             settings.depends.emplace_back(load_service(dependency_name.c_str()),
                     dependency_type::REGULAR);
             break;
         }
         case setting_id_t::DEPENDS_MS:
         {
-            string dependency_name = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string dependency_name = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
+            validate_dep_name_x(dependency_name);
             settings.depends.emplace_back(load_service(dependency_name.c_str()),
                     dependency_type::MILESTONE);
             break;
         }
         case setting_id_t::WAITS_FOR:
         {
-            string dependency_name = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string dependency_name = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
+            validate_dep_name_x(dependency_name);
             settings.depends.emplace_back(load_service(dependency_name.c_str()),
                     dependency_type::WAITS_FOR);
             break;
         }
         case setting_id_t::WAITS_FOR_D:
         {
-            string waitsford = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string waitsford = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
             process_dep_dir(settings.depends, waitsford, dependency_type::WAITS_FOR);
             break;
         }
         case setting_id_t::DEPENDS_ON_D:
         {
-            string depends_on_d = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string depends_on_d = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
             process_dep_dir(settings.depends, depends_on_d, dependency_type::REGULAR);
             break;
         }
         case setting_id_t::DEPENDS_MS_D:
         {
-            string depends_ms_d = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string depends_ms_d = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
             process_dep_dir(settings.depends, depends_ms_d, dependency_type::MILESTONE);
             break;
         }
         case setting_id_t::AFTER:
         {
-            string after_name = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string after_name = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
+            if (!validate_service_name(after_name)) {
+                throw service_description_exc(name, std::string("invalid service name '")
+                        + after_name + "'", details->setting_str, input_pos);
+            }
             settings.after_svcs.emplace_back(std::move(after_name));
             break;
         }
         case setting_id_t::BEFORE:
         {
-            string before_name = read_value_resolved(setting.c_str(), input_pos, i, end,
+            string before_name = read_value_resolved(details->setting_str, input_pos, i, end,
                     service_arg, lookup_var);
+            if (!validate_service_name(before_name)) {
+                throw service_description_exc(name, std::string("invalid service name '")
+                        + before_name + "'", details->setting_str, input_pos);
+            }
             settings.before_svcs.emplace_back(std::move(before_name));
+            break;
+        }
+        case setting_id_t::PREPARED_BY:
+        {
+            string dependency_name = read_value_resolved(details->setting_str, input_pos, i, end,
+                    service_arg, lookup_var);
+            validate_dep_name_x(dependency_name);
+            settings.depends.emplace_back(load_service(dependency_name.c_str()),
+                    dependency_type::PREPARED_BY);
             break;
         }
         case setting_id_t::LOGFILE:
@@ -2048,20 +2088,20 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         case setting_id_t::LOGFILE_PERMISSIONS:
         {
             string log_perm_str = read_setting_value(input_pos, i, end, nullptr);
-            settings.logfile_perms = parse_perms(input_pos, log_perm_str, name, "logfile-permissions");
+            settings.logfile_perms = parse_perms(input_pos, log_perm_str, name, details->setting_str);
             break;
         }
         case setting_id_t::LOGFILE_UID:
         {
             string log_uid_s = read_setting_value(input_pos, i, end, nullptr);
-            settings.logfile_uid = parse_uid_param(input_pos, log_uid_s, name, "logfile-uid",
+            settings.logfile_uid = parse_uid_param(input_pos, log_uid_s, name, details->setting_str,
                     &settings.logfile_uid_gid);
             break;
         }
         case setting_id_t::LOGFILE_GID:
         {
             string log_gid_s = read_setting_value(input_pos, i, end, nullptr);
-            settings.logfile_gid = parse_gid_param(input_pos, log_gid_s, name, "logfile-gid");
+            settings.logfile_gid = parse_gid_param(input_pos, log_gid_s, name, details->setting_str);
             break;
         }
         case setting_id_t::LOG_TYPE:
@@ -2081,7 +2121,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             }
             else {
                 throw service_description_exc(name, "log type must be one of: \"file\", \"buffer\", \"pipe\","
-                        " or \"none\"", "log-type", input_pos);
+                        " or \"none\"", details->setting_str, input_pos);
             }
             break;
         }
@@ -2095,13 +2135,17 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         }
         case setting_id_t::CONSUMER_OF:
         {
-            string consumed_svc_name = read_value_resolved(setting.c_str(), input_pos, i, end,
-                    service_arg, lookup_var);
-            if (consumed_svc_name == name) {
-                throw service_description_exc(name, "service cannot be its own consumer", "consumer-of",
-                        input_pos);
+            string consumed_svc_name = read_value_resolved(details->setting_str, input_pos, i,
+                    end, service_arg, lookup_var);
+            if (!validate_service_name(consumed_svc_name)) {
+                throw service_description_exc(name, std::string("invalid service name '")
+                        + consumed_svc_name + "'", details->setting_str, input_pos);
             }
-            settings.consumer_of_name = consumed_svc_name;
+            if (consumed_svc_name == name) {
+                throw service_description_exc(name, "service cannot be its own consumer",
+                        details->setting_str, input_pos);
+            }
+            settings.consumer_of_name = std::move(consumed_svc_name);
             break;
         }
         case setting_id_t::RESTART:
@@ -2117,8 +2161,9 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 settings.auto_restart = auto_restart_mode::NEVER;
             }
             else {
-                throw service_description_exc(name, "restart must be one of: \"yes\", \"true\","
-                        " \"no\", \"false\" or \"on-failure\"", "restart", input_pos);
+                throw service_description_exc(name, (setting_str::str_restart + " must be one of: "
+                        "\"yes\", \"true\", \"no\", \"false\" or \"on-failure\"").c_str(),
+                        details->setting_str, input_pos);
             }
             break;
         }
@@ -2132,8 +2177,9 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 settings.smooth_recovery = false;
             }
             else {
-                throw service_description_exc(name, "smooth-recovery must be one of: \"yes\","
-                        " \"true\", \"no\" or \"false\"", "smooth-recovery", input_pos);
+                throw service_description_exc(name, (setting_str::str_smooth_recovery + " must be"
+                        " one of: \"yes\", \"true\", \"no\" or \"false\"").c_str(),
+                        details->setting_str, input_pos);
             }
             break;
         }
@@ -2158,7 +2204,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             else {
                 throw service_description_exc(name, "service type must be one of: \"scripted\","
                     " \"process\", \"bgprocess\", \"internal\" or \"triggered\"",
-                    "type", input_pos);
+                    details->setting_str, input_pos);
             }
             break;
         }
@@ -2218,7 +2264,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
 #endif
                 else {
                     throw service_description_exc(name, "unknown option: " + option_txt,
-                            "options", input_pos);
+                            details->setting_str, input_pos);
                 }
             }
             break;
@@ -2242,7 +2288,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 }
                 else {
                     throw service_description_exc(name, "unknown load option: " + option_txt,
-                            "load-options", input_pos);
+                            details->setting_str, input_pos);
                 }
             }
             break;
@@ -2265,14 +2311,14 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         case setting_id_t::RESTART_LIMIT_INTERVAL:
         {
             string interval_str = read_setting_value(input_pos, i, end, nullptr);
-            parse_timespec(input_pos, interval_str, name, "restart-limit-interval",
+            parse_timespec(input_pos, interval_str, name, details->setting_str,
                     settings.restart_interval);
             break;
         }
         case setting_id_t::RESTART_DELAY:
         {
             string rsdelay_str = read_setting_value(input_pos, i, end, nullptr);
-            parse_timespec(input_pos, rsdelay_str, name, "restart-delay", settings.restart_delay);
+            parse_timespec(input_pos, rsdelay_str, name, details->setting_str, settings.restart_delay);
             break;
         }
         case setting_id_t::RESTART_LIMIT_COUNT: {
@@ -2284,24 +2330,29 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         case setting_id_t::STOP_TIMEOUT:
         {
             string stoptimeout_str = read_setting_value(input_pos, i, end, nullptr);
-            parse_timespec(input_pos, stoptimeout_str, name, "stop-timeout", settings.stop_timeout);
+            parse_timespec(input_pos, stoptimeout_str, name, details->setting_str, settings.stop_timeout);
             break;
         }
         case setting_id_t::START_TIMEOUT:
         {
             string starttimeout_str = read_setting_value(input_pos, i, end, nullptr);
-            parse_timespec(input_pos, starttimeout_str, name, "start-timeout", settings.start_timeout);
+            parse_timespec(input_pos, starttimeout_str, name, details->setting_str, settings.start_timeout);
             break;
         }
         case setting_id_t::RUN_AS:
         {
             string run_as_str = read_setting_value(input_pos, i, end, nullptr);
-            settings.run_as_uid = parse_uid_param(input_pos, run_as_str, name, "run-as",
+            settings.run_as_uid = parse_uid_param(input_pos, run_as_str, name, details->setting_str,
                     &settings.run_as_uid_gid);
             break;
         }
         case setting_id_t::CHAIN_TO:
-            settings.chain_to_name = read_setting_value(input_pos, i, end, nullptr);
+            settings.chain_to_name = read_value_resolved(details->setting_str, input_pos, i, end,
+                    service_arg, lookup_var);
+            if (!validate_service_name(settings.chain_to_name)) {
+                throw service_description_exc(name, std::string("invalid chain-to service name '")
+                        + settings.chain_to_name + "'", details->setting_str, input_pos);
+            }
             break;
         case setting_id_t::READY_NOTIFICATION:
         {
@@ -2315,12 +2366,12 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
                 settings.readiness_var = notify_setting.substr(8 /* len 'pipevar:' */);
                 if (settings.readiness_var.empty()) {
                     throw service_description_exc(name, "invalid pipevar variable name",
-                            "ready-notification", input_pos);
+                            details->setting_str, input_pos);
                 }
             }
             else {
                 throw service_description_exc(name, "unrecognised setting: " + notify_setting,
-                        "ready-notification", input_pos);
+                        details->setting_str, input_pos);
             }
             break;
         }
@@ -2329,7 +2380,8 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             string inittab_setting = read_setting_value(input_pos, i, end, nullptr);
             #if USE_UTMPX
                 if (inittab_setting.length() > sizeof(settings.inittab_id)) {
-                    throw service_description_exc(name, "inittab-id setting is too long", input_pos);
+                    throw service_description_exc(name, (setting_str::str_inittab_id + " setting "
+                            "is too long").c_str(), input_pos);
                 }
                 strncpy(settings.inittab_id, inittab_setting.c_str(), sizeof(settings.inittab_id));
             #endif
@@ -2340,7 +2392,8 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             string inittab_setting = read_setting_value(input_pos, i, end, nullptr);
             #if USE_UTMPX
                 if (inittab_setting.length() > sizeof(settings.inittab_line)) {
-                    throw service_description_exc(name, "inittab-line setting is too long", input_pos);
+                    throw service_description_exc(name, (setting_str::str_inittab_line
+                            + " setting is too long").c_str(), input_pos);
                 }
                 strncpy(settings.inittab_line, inittab_setting.c_str(), sizeof(settings.inittab_line));
             #endif
@@ -2350,21 +2403,21 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
         {
             string nofile_setting = read_setting_value(input_pos, i, end, nullptr);
             service_rlimits &nofile_limits = find_rlimits(settings.rlimits, RLIMIT_NOFILE);
-            parse_rlimit(nofile_setting, input_pos, name, "rlimit-nofile", nofile_limits);
+            parse_rlimit(nofile_setting, input_pos, name, details->setting_str, nofile_limits);
             break;
         }
         case setting_id_t::SETTING_RLIMIT_CORE:
         {
             string core_setting = read_setting_value(input_pos, i, end, nullptr);
             service_rlimits &core_limits = find_rlimits(settings.rlimits, RLIMIT_CORE);
-            parse_rlimit(core_setting, input_pos, name, "rlimit-core", core_limits);
+            parse_rlimit(core_setting, input_pos, name, details->setting_str, core_limits);
             break;
         }
         case setting_id_t::SETTING_RLIMIT_DATA:
         {
             string data_setting = read_setting_value(input_pos, i, end, nullptr);
             service_rlimits &data_limits = find_rlimits(settings.rlimits, RLIMIT_DATA);
-            parse_rlimit(data_setting, input_pos, name, "rlimit-data", data_limits);
+            parse_rlimit(data_setting, input_pos, name, details->setting_str, data_limits);
             break;
         }
         case setting_id_t::SETTING_RLIMIT_ADDRSPACE:
@@ -2372,7 +2425,7 @@ void process_service_line(settings_wrapper &settings, ::string_view name, const 
             #if defined(RLIMIT_AS)
                 string addrspace_setting = read_setting_value(input_pos, i, end, nullptr);
                 service_rlimits &as_limits = find_rlimits(settings.rlimits, RLIMIT_AS);
-                parse_rlimit(addrspace_setting, input_pos, name, "rlimit-addrspace", as_limits);
+                parse_rlimit(addrspace_setting, input_pos, name, details->setting_str, as_limits);
             #endif
             break;
         }
