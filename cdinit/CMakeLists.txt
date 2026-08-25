@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.10.0)
-project(cdinit CXX)
-
+project(cdinit LANGUAGES CXX VERSION 0.4.0)
 
 #########################
 # configuration

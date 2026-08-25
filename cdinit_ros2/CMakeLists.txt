@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10.0)
-project(cdinit_ros2 NONE)
+project(cdinit_ros2 LANGUAGES NONE VERSION 0.4.0)
 
 #############
 ## Install ##
