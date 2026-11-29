@@ -1,10 +1,28 @@
 on: [push, pull_request]
 
 jobs:
-    tests:
+    tests_jammy:
+        uses: asherikov/ccws/.github/workflows/reusable_test.yaml@master
+        with:
+            distro: jammy
+            workspace_github_repo: asherikov/sharf
+            workspace_version: main
+            package_github_repo: ${{ github.repository }}
+            package_version: ${{ github.sha }}
+
+    tests_noble:
         uses: asherikov/ccws/.github/workflows/reusable_test.yaml@master
         with:
             distro: noble
+            workspace_github_repo: asherikov/sharf
+            workspace_version: main
+            package_github_repo: ${{ github.repository }}
+            package_version: ${{ github.sha }}
+
+    tests_resolute:
+        uses: asherikov/ccws/.github/workflows/reusable_test.yaml@master
+        with:
+            distro: resolute
             workspace_github_repo: asherikov/sharf
             workspace_version: main
             package_github_repo: ${{ github.repository }}

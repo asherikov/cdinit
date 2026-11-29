@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.10.0)
 project(cdinit LANGUAGES CXX VERSION 0.4.0)
 
+# dinit is C++11 code and relies on std::allocator<T>::construct, which is
+# removed in C++20 mode, pin C++17
+# https://github.com/davmac314/dinit/issues/579
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 #########################
 # configuration
 
